@@ -55,6 +55,7 @@ class SplatView(QWidget):
         self._alive = True
         self._loaded_key = None
         self._splats = None
+        self._fast = None
         self._busy_retry = QTimer(self)
         self._busy_retry.setInterval(600)
         self._busy_retry.timeout.connect(self.request)
@@ -72,8 +73,8 @@ class SplatView(QWidget):
             self._alive = False
             self._cond.notify_all()
 
-    def set_job(self, job: dict | None) -> None:
-        if job is None or not job.get("media") or "gaussians.ply" not in job.get("outputs", {}):
+    def set_job(self, job: dict | None, name: str = "gaussians.ply") -> None:
+        if job is None or not job.get("media") or name not in job.get("outputs", {}):
             self._job = None
             self._img = None
             self._fly = None
@@ -83,19 +84,21 @@ class SplatView(QWidget):
                 self._cond.notify_all()
             self.update()
             return
-        key = (job["id"], job["outputs"]["gaussians.ply"]["v"])
+        key = (job["id"], name, job["outputs"][name]["v"])
         if self._job is not None and self._job["key"] == key:
             self._job["media"] = job["media"]
             return
         m = job["media"]
-        self._job = {"key": key, "id": job["id"], "media": m, "path": engine.jdir(job["id"]) / "gaussians.ply"}
-        self._zc = float(m["zc"])
-        self._target = np.array([0.0, 0.0, self._zc])
-        self._r = self._zc
-        self._theta = 0.0
-        self._phi = math.pi / 2
-        self._fly = None
-        self._anim.stop()
+        same = self._job is not None and self._job["id"] == job["id"] and float(m["zc"]) == self._zc
+        self._job = {"key": key, "id": job["id"], "media": m, "path": engine.jdir(job["id"]) / name}
+        if not same:
+            self._zc = float(m["zc"])
+            self._target = np.array([0.0, 0.0, self._zc])
+            self._r = self._zc
+            self._theta = 0.0
+            self._phi = math.pi / 2
+            self._fly = None
+            self._anim.stop()
         self._img = None
         self.request(final=True)
         self.update()
@@ -186,24 +189,53 @@ class SplatView(QWidget):
         if want.get("unload"):
             self._drop()
             return
-        if engine.STATE["sharp_busy"]:
-            self._bridge.status.emit("busy")
-            return
+        job = want["job"]
+        if any(s is not None and s.released for s in (self._splats, self._fast)):
+            self._drop()
         if not splat_render.available():
             self._bridge.status.emit("unavailable:" + (splat_render.error() or ""))
             return
-        job = want["job"]
+        gpu = engine.STATE["sharp_busy"]
+        big = job["path"].name != "gaussians.ply"
+        quick = big and self._loaded_key == job["key"] and self._fast is not None and not want["final"]
+        if not big or quick:
+            if gpu and gpu != "fit":
+                self._bridge.status.emit("busy")
+                return
+            self._draw(job, want)
+            return
+        if gpu or not engine.GPU_LOCK.try_acquire():
+            self._bridge.status.emit("busy")
+            return
+        try:
+            self._draw(job, want)
+        finally:
+            engine.GPU_LOCK.release()
+
+    def _draw(self, job: dict, want: dict) -> None:
         if self._loaded_key != job["key"]:
             self._drop()
             self._bridge.status.emit("loading")
             self._splats = splat_render.Splats(job["path"])
+            fast = job["path"].with_name("gaussians.ply")
+            if job["path"].name != fast.name and fast.exists():
+                self._fast = splat_render.Splats(fast)
             self._loaded_key = job["key"]
         R, pos, f = render.camera(want["cam"], want["H"])
-        img = splat_render.render(self._splats, R, pos, f, want["W"], want["H"])
+        s = self._fast if self._fast is not None and not want["final"] else self._splats
+        try:
+            img = splat_render.render(s, R, pos, f, want["W"], want["H"])
+        except splat_render.Released:
+            self._drop()
+            self._bridge.status.emit("busy")
+            return
         self._bridge.frame.emit(img, (job["key"], want["seq"], want["final"]))
         self._bridge.status.emit("ok")
 
     def _drop(self) -> None:
+        if self._fast is not None:
+            self._fast.release()
+            self._fast = None
         if self._splats is not None:
             self._splats.release()
             self._splats = None

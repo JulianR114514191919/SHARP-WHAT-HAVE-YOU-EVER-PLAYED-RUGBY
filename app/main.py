@@ -13,6 +13,7 @@ APP = Path(__file__).resolve().parent
 ROOT = APP.parent
 JOBS = ROOT / "app_jobs"
 JOBS.mkdir(exist_ok=True)
+SITE = ROOT / "site_publish.json"
 if sys.stdout is None or sys.stderr is None:
     _log = open(JOBS / "app.log", "a", encoding="utf-8", buffering=1)
     sys.stdout = sys.stderr = _log
@@ -22,8 +23,8 @@ from PySide6.QtCore import QObject, QPoint, QRectF, QSize, Qt, QTimer, QUrl, Sig
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
-                               QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QProgressBar,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+                               QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QProgressBar,
                                QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget)
 
 APP_ID = "SHARP.Photo3D"
@@ -88,12 +89,52 @@ def has(j: dict | None, name: str) -> bool:
     return bool(j and name in (j.get("outputs") or {}))
 
 
+def dur(sec) -> str:
+    m, s = divmod(int(round(sec or 0)), 60)
+    return f"{m} 分 {s} 秒" if m else f"{s} 秒"
+
+
+def site_cmd() -> list[str] | None:
+    try:
+        c = json.loads(SITE.read_text(encoding="utf-8"))
+        return [c.get("node") or "node", c["script"]]
+    except Exception:
+        return None
+
+
+def site_run(args: list[str], on_line=None) -> dict:
+    import subprocess
+
+    p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    last: dict = {}
+    for ln in p.stdout:
+        try:
+            m = json.loads(ln)
+        except ValueError:
+            continue
+        last = m
+        if on_line and m.get("type") == "progress":
+            on_line(m)
+    p.wait()
+    if last.get("type") == "error":
+        raise RuntimeError(last.get("message") or "失敗")
+    if last.get("type") != "done":
+        raise RuntimeError("沒有回應")
+    return last
+
+
 def state_text(j: dict) -> tuple[str, str]:
     if j.get("removing"):
         return "移除中…", ""
     if j["state"] == "error":
         return "出錯了：" + (j.get("error") or "").split("\n")[0], "err"
     if j["state"] == "done":
+        h = j.get("hires") or {}
+        if h.get("state") == "running":
+            return "高精細：" + (h.get("text") or "做中"), "ok"
+        if h.get("state") == "queued":
+            return "高精細排隊中", "ok"
         c = j.get("color") or {}
         n = (j.get("media") or {}).get("n", 72)
         if c.get("state") == "rendering":
@@ -168,11 +209,14 @@ class JobItem(QWidget):
         t, cls = state_text(j)
         self.st.setText(t)
         self.st.setStyleSheet({"err": "color:#e2735f;", "ok": "color:#8fc48a;"}.get(cls, "color:#b2a693;") + "font-size:9pt;")
-        busy = j["state"] in ("running", "queued")
+        h = j.get("hires") or {}
+        hbusy = j["state"] == "done" and h.get("state") in ("queued", "running")
+        busy = j["state"] in ("running", "queued") or hbusy
         self.bar.setVisible(busy)
         if busy:
-            p = j.get("prog")
-            if p is None and j["state"] == "running":
+            p = h.get("prog") if hbusy else j.get("prog")
+            running = h.get("state") == "running" if hbusy else j["state"] == "running"
+            if p is None and running:
                 self.bar.setRange(0, 0)
             else:
                 self.bar.setRange(0, 1000)
@@ -434,6 +478,9 @@ class Bridge(QObject):
     added = Signal(object)
     msg = Signal(str)
     removed = Signal(str, object)
+    undetach = Signal(str, object)
+    site = Signal(str, object)
+    thumb = Signal(object, object)
 
 
 class Drop(QFrame):
@@ -461,7 +508,11 @@ class Main(QMainWindow):
         self.bridge.added.connect(self._on_added)
         self.bridge.msg.connect(lambda m: self.toast(m))
         self.bridge.removed.connect(self._on_removed)
+        self.bridge.undetach.connect(self._on_undetach)
+        self.bridge.site.connect(self._on_site_list)
+        self.bridge.thumb.connect(self._on_thumb)
         self.detached: set[str] = set()
+        self.pending_remove: set[str] = set()
         engine.listen(lambda jid: self.bridge.changed.emit(jid))
         self._pending = False
         self._build()
@@ -564,13 +615,44 @@ class Main(QMainWindow):
         g3.addWidget(self.empty3, 0, 0)
         self.hint = QLabel("左鍵拖曳＝轉　滾輪＝前後　右鍵拖曳＝平移")
         self.hint.setObjectName("hint")
-        g3.addWidget(self.hint, 0, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        hintbox = QWidget()
+        hintbox.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        hl3 = QVBoxLayout(hintbox)
+        hl3.setContentsMargins(12, 10, 0, 0)
+        hl3.addWidget(self.hint)
+        g3.addWidget(hintbox, 0, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.note = QLabel()
         self.note.setObjectName("note")
         self.note.hide()
-        g3.addWidget(self.note, 0, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+        self.qual = QWidget()
+        self.qual.setObjectName("views")
+        ql = QHBoxLayout(self.qual)
+        ql.setContentsMargins(0, 0, 0, 0)
+        ql.setSpacing(6)
+        self.qualgroup = QButtonGroup(self)
+        for i, name in enumerate(("一般", "高精細")):
+            qb = QPushButton(name)
+            qb.setCheckable(True)
+            qb.setChecked(i == 1)
+            self.qualgroup.addButton(qb, i)
+            ql.addWidget(qb)
+        self.qualgroup.idClicked.connect(self._set_quality)
+        self.qual.hide()
+        self.show_hires = True
+        self.busy3 = QLabel()
+        self.busy3.setObjectName("note")
+        self.busy3.hide()
+        corner = QWidget()
+        corner.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        cl3 = QVBoxLayout(corner)
+        cl3.setContentsMargins(0, 10, 12, 0)
+        cl3.setSpacing(8)
+        cl3.addWidget(self.qual, 0, Qt.AlignmentFlag.AlignRight)
+        cl3.addWidget(self.note, 0, Qt.AlignmentFlag.AlignRight)
+        cl3.addWidget(self.busy3, 0, Qt.AlignmentFlag.AlignRight)
+        g3.addWidget(corner, 0, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
         self._view_key = None
-        for w in (self.hint, self.note):
+        for w in (self.hint, self.note, self.busy3):
             w.setContentsMargins(0, 0, 0, 0)
         g3.setContentsMargins(0, 0, 0, 0)
         views = QWidget()
@@ -647,6 +729,13 @@ class Main(QMainWindow):
         self.jobs = self.engine.snapshot()
         self.info = self.engine.info()
         ids = [j["id"] for j in self.jobs]
+        for jid in list(self.pending_remove):
+            j = next((x for x in self.jobs if x["id"] == jid), None)
+            if j is None or not j.get("removing"):
+                self.pending_remove.discard(jid)
+                self.detached.discard(jid)
+                if j is not None:
+                    self.toast("移除不了：這張的檔案正被別的程式開著（例如 Blender 或 LichtFeld），關掉後再移除一次", 7000)
         for jid in list(self.items):
             if jid not in ids:
                 self.list.takeItem(self.list.row(self.items.pop(jid)))
@@ -717,38 +806,56 @@ class Main(QMainWindow):
         if not self.adding:
             self.tSub.setText("　·　".join(bits))
 
+    def _set_quality(self, i: int) -> None:
+        self.show_hires = i == 1
+        self.render_3d(self.cur())
+
     def render_3d(self, j: dict | None) -> None:
+        hi = has(j, "gaussians_hires.ply")
+        name = "gaussians_hires.ply" if hi and self.show_hires else "gaussians.ply"
         ready = bool(j and has(j, "gaussians.ply") and j.get("media") and j["id"] not in self.detached)
-        key = (j["id"], j["outputs"]["gaussians.ply"]["v"]) if ready else None
+        key = (j["id"], name, j["outputs"][name]["v"]) if ready else None
+        zc = float(j["media"]["zc"]) if ready else None
         if key != self._view_key:
+            same = (key is not None and self._view_key is not None and key[0] == self._view_key[0]
+                    and zc == getattr(self, "_view_zc", None))
             self._view_key = key
-            self.viewgroup.button(0).setChecked(True)
-            self.note.hide()
+            if not same:
+                self.viewgroup.button(0).setChecked(True)
+                self.note.hide()
+        self._view_zc = zc
         if ready and key != getattr(self, "_status_key", None):
             self._status_key = key
             self.view_state = "loading"
-        self.view.set_job(j if ready else None)
+        self.view.set_job(j if ready else None, name)
         unusable = self.view_state.startswith("unavailable")
         self.hint.setVisible(ready and not unusable)
         self.views.setVisible(ready and not unusable)
+        self.qual.setVisible(ready and hi and not unusable)
+        self.qualgroup.button(1 if self.show_hires else 0).setChecked(True)
         if not ready:
             self.note.hide()
+            self.busy3.hide()
             self.empty3.setText((f"{state_text(j)[0]}\n3D 算好就會出現在這裡" if j else
                                  "把照片拖進來\n算好之後這裡可以直接轉來轉去看 3D"))
             self.empty3.show()
             return
         has_frame = self.view.grab_frame() is not None
+        gpu = ("顯示卡正在做高精細版" if any((x.get("hires") or {}).get("state") == "running" for x in self.jobs)
+               else "顯示卡正在算別張照片")
         text = ""
         if unusable:
             text = "這台電腦畫不了 3D 預覽\n" + self.view_state.split(":", 1)[-1][:160]
         elif self.view_state.startswith("error"):
             text = "3D 預覽出錯了\n" + self.view_state.split(":", 1)[-1][:160]
         elif not has_frame and self.view_state == "busy":
-            text = "顯示卡正在算別張照片\n算完就會出現"
+            text = gpu + "\n算完就會出現"
         elif not has_frame:
-            text = "載入 3D 中…"
+            text = "載入高精細 3D 中…\n點很多，要等十幾秒" if name == "gaussians_hires.ply" else "載入 3D 中…"
         self.empty3.setText(text)
         self.empty3.setVisible(bool(text))
+        self.busy3.setText(gpu + "，3D 先不能轉，算完就好")
+        self.busy3.setVisible(has_frame and self.view_state == "busy" and not unusable)
 
     def _view_status(self, s: str) -> None:
         self.view_state = s
@@ -781,7 +888,7 @@ class Main(QMainWindow):
         card.sub.setText(sub)
         a = self._aspect(j)
         if j["id"] in self.detached:
-            card.show_wait("移除中…", None, a)
+            card.show_wait("移除中…" if j.get("removing") else "處理中…", None, a)
         elif has(j, name):
             card.show_file(ROOT / "app_jobs" / j["id"] / name, (j["id"], j["outputs"][name]["v"]), a)
         else:
@@ -838,15 +945,23 @@ class Main(QMainWindow):
                 return "沒有做出來"
             return j.get("text") if media and (j.get("text") or "").startswith(k) else "做影片的時候會出現"
 
-        self.slot(self.cColor, j, "video_color.mp4", f"在原本拍照的位置附近晃一圈（{n / 24:.0f} 秒）", cw, prog)
+        if has(j, "video_color_hires.mp4"):
+            self.slot(self.cColor, j, "video_color_hires.mp4", f"高精細版，在原本拍照的位置附近晃一圈（{n / 24:.0f} 秒）", cw, prog)
+        else:
+            self.slot(self.cColor, j, "video_color.mp4", f"在原本拍照的位置附近晃一圈（{n / 24:.0f} 秒）", cw, prog)
         self.slot(self.cDepthV, j, "video_depth.mp4", "同一個晃動，改用距離上色", mw("距離測繪影片"), mt("距離測繪影片"))
         self.slot(self.cPoints, j, "video_points.mp4", "沒上色的點，越近越亮", mw("點雲影片"), mt("點雲影片"))
 
     def render_files(self, j: dict | None) -> None:
+        h = (j or {}).get("hires") or {}
         key = None if j is None else json.dumps([j["id"], j["state"], j.get("outputs"), j.get("photo"), j.get("f35_override"),
-                                                 j.get("error"), j.get("times"), j.get("sharp"), bool(self.info.get("lichtfeld"))],
+                                                 j.get("error"), j.get("times"), j.get("sharp"), bool(self.info.get("lichtfeld")),
+                                                 {k: v for k, v in h.items() if k not in ("text", "prog")},
+                                                 j.get("hires_ok"), (j.get("color") or {}).get("state"),
+                                                 self.info.get("cpu_job") == j["id"]],
                                                 sort_keys=True, default=str)
         if key == self._files_key:
+            self._hires_progress(h)
             return
         self._files_key = key
         while self.fl.count():
@@ -878,6 +993,11 @@ class Main(QMainWindow):
             has(j, "scene.blend"), True)
         if self.info.get("lichtfeld"):
             btn("用 LichtFeld 打開", lambda: self.open_with(jid, "lichtfeld", "LichtFeld 開啟中"), has(j, "gaussians.ply"))
+            if has(j, "gaussians_hires.ply"):
+                btn("用 LichtFeld 打開高精細版",
+                    lambda: self.open_with(jid, "lichtfeld_hires", "LichtFeld 開啟中（點很多，要等一下）"))
+        if site_cmd():
+            btn("放上網站", lambda: self.publish_site(jid), has(j, "gaussians.ply"))
         btn("打開資料夾", lambda: self.open_with(jid, "folder", None))
         btn("看原始照片", lambda: self.open_with(jid, "photo", None))
         btn("移除這張（丟到資源回收筒）", lambda: self.remove(jid))
@@ -912,7 +1032,8 @@ class Main(QMainWindow):
         ln.setObjectName("small")
         cml.addWidget(ln)
         busy = (j["state"] in ("queued", "running", "adding") or self.info.get("cpu_job") == j["id"]
-                or (j.get("color") or {}).get("state") in ("rendering", "encoding", "pending"))
+                or (j.get("color") or {}).get("state") in ("rendering", "encoding", "pending")
+                or (j.get("hires") or {}).get("state") in ("queued", "running"))
         chg = QWidget()
         chl = QHBoxLayout(chg)
         chl.setContentsMargins(0, 0, 0, 0)
@@ -943,11 +1064,17 @@ class Main(QMainWindow):
             chl.addWidget(rs)
         chl.addStretch(1)
         self.fl.addWidget(self._rows([("現在用的", cur, ""), ("相機／鏡頭", cam, ""), ("改成", chg, "")]))
+        self.fl.addWidget(self._sec("高精細（照片切成好幾塊各算一次，再拼回來）"))
+        self.fl.addWidget(self._rows([("高精細版", self._hires_box(j, busy), "")]))
         self.fl.addWidget(self._sec("做出來的檔案"))
         files = [("gaussians.ply", "3D 高斯點（通用格式）", "可以丟進 LichtFeld、SuperSplat 之類的高斯檢視器"),
                  ("scene.blend", "Blender 檔", "每顆點畫成一顆小球、照片原本的顏色；相機在原本拍照的位置"),
                  ("depth.png", "距離測繪圖", ""), ("video_color.mp4", "彩色 3D 影片", ""),
                  ("video_depth.mp4", "距離測繪影片", ""), ("video_points.mp4", "點雲影片", "")]
+        if has(j, "gaussians_hires.ply"):
+            files.insert(1, ("gaussians_hires.ply", "高精細 3D 高斯點", "點很多，用檢視器開會比較慢"))
+        if has(j, "video_color_hires.mp4"):
+            files.insert(5, ("video_color_hires.mp4", "高精細彩色 3D 影片", ""))
         rows = []
         for n, t, dsc in files:
             v = QWidget()
@@ -987,6 +1114,136 @@ class Main(QMainWindow):
             ("花的時間", QLabel("、".join(parts) or "—"), ""),
         ]))
         self.fl.addStretch(1)
+
+    def _hires_box(self, j: dict, busy: bool) -> QWidget:
+        jid = j["id"]
+        h = j.get("hires") or {}
+        st = h.get("state")
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(6)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        if st in ("queued", "running"):
+            self._hb_text = QLabel()
+            v.addWidget(self._hb_text)
+            self._hb_bar = QProgressBar()
+            self._hb_bar.setTextVisible(False)
+            v.addWidget(self._hb_bar)
+            self._hires_progress(h)
+            cb = QPushButton("取消")
+            cb.setEnabled(not h.get("cancel"))
+            cb.clicked.connect(lambda: self.hires_cancel(jid))
+            row.addWidget(cb)
+        elif st == "done":
+            n = h.get("gaussians") or 0
+            base_n = (j.get("sharp") or {}).get("gaussians") or 0
+            size = (j["outputs"].get("gaussians_hires.ply") or {}).get("size") or 0
+            total = (h.get("times") or {}).get("total_s")
+            parts = [f"{n / 1e4:.0f} 萬顆點" + (f"（一般版 {base_n / 1e4:.0f} 萬顆）" if base_n else "")]
+            if size:
+                parts.append(mb(size))
+            if total:
+                parts.append(f"花了 {dur(total)}")
+            v.addWidget(QLabel("完成：" + "、".join(parts)))
+            if h.get("note"):
+                nl = QLabel(h["note"])
+                nl.setObjectName("small")
+                nl.setWordWrap(True)
+                v.addWidget(nl)
+            rb = QPushButton("重做")
+            rb.setEnabled(not busy)
+            rb.clicked.connect(lambda: self.hires_request(jid, True))
+            row.addWidget(rb)
+            db = QPushButton("刪掉高精細版（丟到資源回收筒）")
+            db.setEnabled(not busy)
+            db.clicked.connect(lambda: self.hires_drop(jid))
+            row.addWidget(db)
+        else:
+            if st == "failed":
+                el = QLabel("上次沒做出來：" + (h.get("error") or "").split("\n")[0])
+                el.setObjectName("err")
+                el.setWordWrap(True)
+                v.addWidget(el)
+            if j.get("hires_ok"):
+                gb = QPushButton("做高精細版（約 6 分鐘）")
+                gb.setObjectName("primary")
+                gb.setEnabled(j["state"] == "done" and not busy)
+                gb.clicked.connect(lambda: self.hires_request(jid))
+                row.addWidget(gb)
+            elif (j.get("photo") or {}).get("orig_px"):
+                v.addWidget(QLabel("這張照片不夠大（長邊要 2560、短邊要 1707 像素以上），分塊也不會更清楚"))
+        row.addStretch(1)
+        v.addLayout(row)
+        dl = QLabel("從原本的角度看，細節會接近原照片；側面、背面一樣是猜的。檔案大約是一般版的 6 倍，"
+                    "Blender 檔和「放上網站」仍然用一般版。")
+        dl.setObjectName("small")
+        dl.setWordWrap(True)
+        v.addWidget(dl)
+        return w
+
+    def _hires_progress(self, h: dict) -> None:
+        lbl, bar = getattr(self, "_hb_text", None), getattr(self, "_hb_bar", None)
+        if lbl is None or bar is None or h.get("state") not in ("queued", "running"):
+            return
+        try:
+            lbl.setText(h.get("text") or "排隊中")
+            if h.get("prog") is None and h.get("state") == "running":
+                bar.setRange(0, 0)
+            else:
+                bar.setRange(0, 1000)
+                bar.setValue(int((h.get("prog") or 0) * 1000))
+        except RuntimeError:
+            self._hb_text = self._hb_bar = None
+
+    def hires_request(self, jid: str, redo: bool = False) -> None:
+        if redo:
+            box = QMessageBox(self)
+            box.setWindowTitle("高精細")
+            box.setText("重做會先把現在的高精細版刪掉，再重新算一次（約 6 分鐘）。要重做嗎？")
+            box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            box.button(QMessageBox.StandardButton.Yes).setText("重做")
+            box.button(QMessageBox.StandardButton.No).setText("取消")
+            if box.exec() != QMessageBox.StandardButton.Yes:
+                return
+        self._release_media(jid)
+        err = self.engine.request_hires(jid)
+        self.toast(err or "高精細版排隊了，做好會自動換上")
+        self.refresh()
+
+    def hires_cancel(self, jid: str) -> None:
+        self.engine.cancel_hires(jid)
+        self.toast("取消高精細版")
+        self.refresh()
+
+    def hires_drop(self, jid: str) -> None:
+        box = QMessageBox(self)
+        box.setWindowTitle("高精細")
+        box.setText("把高精細版（3D 檔和影片）丟到資源回收筒？\n一般版不受影響，要的話還能從資源回收筒拿回來。")
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.button(QMessageBox.StandardButton.Yes).setText("丟掉")
+        box.button(QMessageBox.StandardButton.No).setText("取消")
+        if box.exec() != QMessageBox.StandardButton.Yes:
+            return
+        self.detached.add(jid)
+        self._release_media(jid)
+
+        def work() -> None:
+            try:
+                err = self.engine.drop_hires(jid)
+            except Exception as e:
+                err = f"刪不掉：{e}"
+            self.bridge.undetach.emit(jid, err)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_undetach(self, jid: str, err) -> None:
+        if jid not in self.pending_remove:
+            self.detached.discard(jid)
+        if err:
+            self.toast(err, 7000)
+        self.refresh()
 
     def _clear(self, lay) -> None:
         while lay.count():
@@ -1039,11 +1296,130 @@ class Main(QMainWindow):
 
         threading.Thread(target=work, daemon=True).start()
 
+    def publish_site(self, jid: str) -> None:
+        cmd = site_cmd()
+        if not cmd:
+            return
+        self.toast("讀取照片牆…")
+
+        def work() -> None:
+            try:
+                self.bridge.site.emit(jid, site_run(cmd + ["list"]).get("photos") or [])
+            except Exception as e:
+                self.bridge.msg.emit(f"讀不到照片牆：{e}")
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_thumb(self, it, data) -> None:
+        try:
+            pm = QPixmap()
+            if pm.loadFromData(data):
+                it.setIcon(QIcon(pm.scaled(300, 300, Qt.AspectRatioMode.KeepAspectRatio,
+                                           Qt.TransformationMode.SmoothTransformation)))
+        except RuntimeError:
+            pass
+
+    def _on_site_list(self, jid: str, photos: list) -> None:
+        self.toastw.hide()
+        j = next((x for x in self.jobs if x["id"] == jid), None)
+        photos = [p for p in photos if not p.get("pano")]
+        if j is None or not photos:
+            self.toast("照片牆上沒有可以放的照片")
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("放上網站")
+        dlg.resize(780, 580)
+        lay = QVBoxLayout(dlg)
+        lst = QListWidget()
+        lst.setViewMode(QListWidget.ViewMode.IconMode)
+        lst.setIconSize(QSize(150, 150))
+        lst.setResizeMode(QListWidget.ResizeMode.Adjust)
+        lst.setMovement(QListWidget.Movement.Static)
+        lst.setWordWrap(True)
+        lst.setSpacing(6)
+        lay.addWidget(lst, 1)
+        stem = Path(j.get("name") or "").stem.lower()
+        pick = None
+        items = []
+        for p in photos:
+            label = p.get("caption") or Path(p.get("name") or "").stem or p["id"]
+            if p.get("album"):
+                label += "\n" + p["album"]
+            if p.get("has3d"):
+                label += "\n已有 3D"
+            it = QListWidgetItem(label)
+            it.setData(Qt.ItemDataRole.UserRole, p)
+            it.setSizeHint(QSize(170, 214))
+            lst.addItem(it)
+            items.append((it, p.get("thumb")))
+            if pick is None and stem and Path(p.get("name") or "").stem.lower() == stem:
+                pick = it
+        if pick is not None:
+            lst.setCurrentItem(pick)
+            lst.scrollToItem(pick)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        cancel = QPushButton("取消")
+        ok = QPushButton("放上去")
+        ok.setObjectName("primary")
+        row.addWidget(cancel)
+        row.addWidget(ok)
+        lay.addLayout(row)
+        cancel.clicked.connect(dlg.reject)
+        ok.clicked.connect(dlg.accept)
+        lst.itemDoubleClicked.connect(lambda _: dlg.accept())
+        alive = [True]
+
+        def thumbs() -> None:
+            import urllib.request
+
+            for it, url in items:
+                if not alive[0]:
+                    return
+                if not url:
+                    continue
+                try:
+                    data = urllib.request.urlopen(url, timeout=20).read()
+                except Exception:
+                    continue
+                self.bridge.thumb.emit(it, data)
+
+        threading.Thread(target=thumbs, daemon=True).start()
+        res = dlg.exec()
+        alive[0] = False
+        cur = lst.currentItem()
+        if res != QDialog.DialogCode.Accepted or cur is None:
+            return
+        p = cur.data(Qt.ItemDataRole.UserRole)
+        if p.get("has3d"):
+            box = QMessageBox(self)
+            box.setWindowTitle("放上網站")
+            box.setText("這張已經有 3D 了，要換成這一份嗎？")
+            box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            box.button(QMessageBox.StandardButton.Yes).setText("換掉")
+            box.button(QMessageBox.StandardButton.No).setText("取消")
+            if box.exec() != QMessageBox.StandardButton.Yes:
+                return
+        d = JOBS / jid
+        cmd = site_cmd()
+        self.toast("放上網站中…", 120000)
+
+        def work() -> None:
+            try:
+                r = site_run(cmd + ["publish", "--ply", str(d / "gaussians.ply"), "--job", str(d / "job.json"),
+                                    "--photo", p["id"]], lambda m: self.bridge.msg.emit(m.get("text") or "…"))
+                self.bridge.msg.emit(f"已放上網站（{r.get('bytes', 0) / 1e6:.1f} MB）")
+            except Exception as e:
+                self.bridge.msg.emit(f"放不上去：{e}")
+
+        threading.Thread(target=work, daemon=True).start()
+
     def _release_media(self, jid: str) -> None:
         if self.sel == jid:
             for c in (self.cPhoto, self.cDepth, self.cBlend, self.cColor, self.cDepthV, self.cPoints):
                 c.release()
             self.view.set_job(None)
+            self._view_key = None
 
     def remove(self, jid: str) -> None:
         j = next((x for x in self.jobs if x["id"] == jid), None)
@@ -1070,12 +1446,26 @@ class Main(QMainWindow):
         threading.Thread(target=work, daemon=True).start()
 
     def _on_removed(self, jid: str, err) -> None:
-        self.detached.discard(jid)
+        j = self.engine.JOBLIST.get(jid)
+        if not err and j is not None and j.get("removing"):
+            self.pending_remove.add(jid)
+        else:
+            self.detached.discard(jid)
         if err:
             self.toast(err, 7000)
         self.refresh()
 
     def rerun(self, jid: str, f35: float | None) -> None:
+        j = next((x for x in self.jobs if x["id"] == jid), None)
+        if j and (j.get("hires") or {}).get("state") == "done":
+            box = QMessageBox(self)
+            box.setWindowTitle("重算")
+            box.setText("換焦距會重算 3D，做好的高精細版也會一起刪掉（它是照現在的焦距做的），之後要再按一次「做高精細版」。要繼續嗎？")
+            box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            box.button(QMessageBox.StandardButton.Yes).setText("重算")
+            box.button(QMessageBox.StandardButton.No).setText("取消")
+            if box.exec() != QMessageBox.StandardButton.Yes:
+                return
         self._release_media(jid)
         err = self.engine.rerun(jid, f35)
         self.toast(err or "重新排隊了")

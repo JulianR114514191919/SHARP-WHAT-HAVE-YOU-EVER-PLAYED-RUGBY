@@ -177,7 +177,7 @@ def render_video(exe: Path, ply: Path, cams: list[dict], out: Path, W: int, H: i
 
 
 def viewer_ply(ply: Path) -> Path:
-    out = ply.with_name("lichtfeld_view.ply")
+    out = ply.with_name("lichtfeld_view" + ply.stem[len("gaussians"):] + ".ply")
     if out.exists() and out.stat().st_mtime >= ply.stat().st_mtime:
         return out
     raw = ply.read_bytes()
@@ -206,6 +206,8 @@ def viewer_ply(ply: Path) -> Path:
 
 def open_viewer(exe: Path, ply: Path) -> bool:
     with _VIEW_LOCK:
+        if not ply.exists():
+            return False
         now = time.monotonic()
         if now - _OPENED.get(str(ply), -1e9) < 8:
             return True

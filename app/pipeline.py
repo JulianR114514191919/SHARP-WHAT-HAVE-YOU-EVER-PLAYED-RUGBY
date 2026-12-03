@@ -84,12 +84,12 @@ def focal_35(ex: dict) -> dict:
     return {"f35": 30.0, "how": "照片沒有寫焦距，先猜 30 mm", "guessed": True}
 
 
-def load_photo(path: Path) -> tuple[np.ndarray, dict]:
+def load_photo(path: Path, long_side: int | None = WORK_LONG) -> tuple[np.ndarray, dict]:
     img = Image.open(path)
     ex = read_exif(img)
     w0, h0 = img.size
-    if img.format == "JPEG":
-        img.draft("RGB", (WORK_LONG, WORK_LONG))
+    if img.format == "JPEG" and long_side:
+        img.draft("RGB", (long_side, long_side))
     img = ImageOps.exif_transpose(img)
     if img.mode != "RGB":
         if img.mode in ("RGBA", "LA", "PA") or "transparency" in img.info:
@@ -98,8 +98,8 @@ def load_photo(path: Path) -> tuple[np.ndarray, dict]:
             img = bg
         else:
             img = img.convert("RGB")
-    if max(img.size) > WORK_LONG:
-        s = WORK_LONG / max(img.size)
+    if long_side and max(img.size) > long_side:
+        s = long_side / max(img.size)
         img = img.resize((max(1, round(img.width * s)), max(1, round(img.height * s))), Image.LANCZOS)
     rgb = np.asarray(img)
     rot = int(ex.get("Orientation", 1) or 1) in (5, 6, 7, 8)
@@ -224,13 +224,15 @@ class Sharp:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    def predict(self, rgb: np.ndarray, f_px: float):
+    def predict(self, rgb: np.ndarray, f_px: float, size: tuple[int, int] | None = None,
+                center: tuple[float, float] | None = None):
         import torch
 
-        h, w = rgb.shape[:2]
+        w, h = size or (rgb.shape[1], rgb.shape[0])
+        cx, cy = center or (w / 2, h / 2)
         resized = prepare(rgb)
         try:
-            g = predict(self.model, resized, w, h, f_px, self.device, self.dtype)
+            g = predict(self.model, resized, w, h, f_px, self.device, self.dtype, cx, cy)
             g = g.to(torch.device("cpu"))
             if self.device.type == "cuda":
                 torch.cuda.empty_cache()
@@ -240,9 +242,9 @@ class Sharp:
                 raise
         gc.collect()
         torch.cuda.empty_cache()
-        return self._predict_cpu(resized, w, h, f_px), "cpu"
+        return self._predict_cpu(resized, w, h, f_px, cx, cy), "cpu"
 
-    def _predict_cpu(self, resized, w: int, h: int, f_px: float):
+    def _predict_cpu(self, resized, w: int, h: int, f_px: float, cx: float, cy: float):
         import torch
 
         cpu = torch.device("cpu")
@@ -251,7 +253,7 @@ class Sharp:
         gc.collect()
         torch.cuda.empty_cache()
         try:
-            return predict(self.model, resized, w, h, f_px, cpu, torch.float32)
+            return predict(self.model, resized, w, h, f_px, cpu, torch.float32, cx, cy)
         finally:
             try:
                 self.model = self.model.to(self.device, dtype=self.dtype)
@@ -269,15 +271,18 @@ def prepare(image: np.ndarray):
     return F.interpolate(t[None], size=(INTERNAL[1], INTERNAL[0]), mode="bilinear", align_corners=True)
 
 
-def predict(model, resized, width: int, height: int, f_px: float, device, dtype):
+def predict(model, resized, width: int, height: int, f_px: float, device, dtype, cx: float | None = None,
+            cy: float | None = None):
     import torch
     from sharp.utils.gaussians import Gaussians3D, unproject_gaussians
 
+    cx = width / 2 if cx is None else cx
+    cy = height / 2 if cy is None else cy
     with torch.no_grad():
         disparity = torch.tensor([f_px / width], device=device, dtype=torch.float32)
         g = model(resized.to(device=device, dtype=dtype), disparity.to(dtype))
         g = Gaussians3D(*[t.float() for t in g])
-        K = torch.tensor([[f_px, 0, width / 2, 0], [0, f_px, height / 2, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
+        K = torch.tensor([[f_px, 0, cx, 0], [0, f_px, cy, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
                          device=device, dtype=torch.float32)
         K[0] *= INTERNAL[0] / width
         K[1] *= INTERNAL[1] / height

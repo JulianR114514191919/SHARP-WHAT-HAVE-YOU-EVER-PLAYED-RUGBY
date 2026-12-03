@@ -23,6 +23,7 @@ NO_WINDOW = 0x08000000
 IDLE_RELEASE_S = 300
 
 sys.path.insert(0, str(APP))
+import hires
 import lichtfeld
 import pipeline
 import render
@@ -30,7 +31,10 @@ import splat_render
 
 
 def log(*a) -> None:
-    print(time.strftime("%H:%M:%S"), *a, flush=True)
+    try:
+        print(time.strftime("%H:%M:%S"), *a, flush=True)
+    except Exception:
+        pass
 
 
 def find_blender() -> Path | None:
@@ -56,17 +60,55 @@ def to_recycle_bin(path: Path) -> bool:
     return ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op)) == 0 and not path.exists()
 
 
+class GpuLock:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._mu = threading.Lock()
+        self.waiting = 0
+
+    def __enter__(self):
+        with self._mu:
+            self.waiting += 1
+        try:
+            self._lock.acquire()
+        finally:
+            with self._mu:
+                self.waiting -= 1
+        splat_render.release_all(splat_render.BIG)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._lock.release()
+
+    def try_acquire(self) -> bool:
+        return self._lock.acquire(blocking=False)
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+
 LOCK = threading.RLock()
 ADD_LOCK = threading.Lock()
 JOBLIST: dict[str, dict] = {}
 GPU_Q: queue.Queue = queue.Queue()
 CPU_Q: queue.Queue = queue.Queue()
-STATE = {"sharp_busy": False, "blender_busy": False, "gpu_job": None, "cpu_job": None, "last_sharp": 0.0}
+HIRES_Q: queue.Queue = queue.Queue()
+STATE = {"sharp_busy": False, "blender_busy": False, "gpu_job": None, "cpu_job": None, "hires_job": None,
+         "last_sharp": 0.0}
 PROCS: dict[str, subprocess.Popen] = {}
+STOPPING = threading.Event()
 SHARP = pipeline.Sharp()
-GPU_LOCK = threading.Lock()
+GPU_LOCK = GpuLock()
 OUTPUTS = ["photo.jpg", "thumb.jpg", "gaussians.ply", "depth.png", "video_color.mp4", "video_depth.mp4",
-           "video_points.mp4", "scene.blend", "blender_preview.jpg"]
+           "video_points.mp4", "scene.blend", "blender_preview.jpg", "gaussians_hires.ply", "video_color_hires.mp4"]
+HIRES_OUT = ("gaussians_hires.ply", "video_color_hires.mp4")
+HIRES_PROC = ":hires"
+HIRES_FILES = ["gaussians_hires.ply", "video_color_hires.mp4", "lichtfeld_view_hires.ply"]
+HIRES_TEMP = ["gaussians_hires.ply.tmp", "video_color_hires.lfs-raw.mp4", "video_color_hires.lfs-part.mp4",
+              "video_color_hires.enc.mp4", "video_color_hires.camera_path.json", "lichtfeld_view_hires.ply.tmp"]
 _listeners: list = []
 
 
@@ -136,14 +178,16 @@ def check(job: dict) -> None:
 def summary(job: dict) -> dict:
     d = jdir(job["id"])
     outs = {}
+    hdone = (job.get("hires") or {}).get("state") == "done"
     for name in OUTPUTS:
         p = d / name
-        if p.exists():
+        if (hdone or name not in HIRES_OUT) and p.exists():
             st = p.stat()
             outs[name] = {"size": st.st_size, "v": st.st_mtime_ns}
     s = {k: job.get(k) for k in ("id", "name", "created", "state", "stage", "text", "prog", "error", "photo",
-                                 "f35_override", "sharp", "color", "times", "removing", "blender_note", "input")}
+                                 "f35_override", "sharp", "color", "times", "removing", "blender_note", "input", "hires")}
     s["outputs"] = outs
+    s["hires_ok"] = hires_plan(job) is not None
     if job.get("media"):
         s["media"] = {**{k: job["media"][k] for k in ("W", "H", "zc", "vfov_deg", "photo_px")},
                       "n": len(job["media"]["cams"])}
@@ -172,6 +216,15 @@ def load_jobs() -> None:
             job = json.loads(f.read_text(encoding="utf-8"))
         except Exception:
             continue
+        if job.get("removing"):
+            if to_recycle_bin(d):
+                log("上次沒移除完，這次移除了", d.name)
+                continue
+            job.pop("removing", None)
+            if job.get("state") in ("queued", "running"):
+                job.update(state="error", stage="error", text="出錯了", prog=None,
+                           error="上次沒移除完：這張的檔案正被別的程式開著，關掉後再移除一次")
+            save_job(job)
         JOBLIST[job["id"]] = job
         for name in ("video_color.lfs-raw.mp4", "video_color.lfs-part.mp4", "video_color.enc.mp4",
                      "video_depth.enc.mp4", "video_points.enc.mp4"):
@@ -192,7 +245,23 @@ def load_jobs() -> None:
                 job.update(state="queued", stage="queued", text="排隊中", prog=None, error=None)
                 GPU_Q.put(job["id"])
             save_job(job)
-        elif job.get("state") == "done":
+        for name in HIRES_TEMP:
+            rm(d / name)
+        for p in d.glob("*.del"):
+            rm(p)
+        shutil.rmtree(d / "frames_video_color_hires", ignore_errors=True)
+        h = job.get("hires") or {}
+        if h.get("state") in ("queued", "running"):
+            if not h.get("cancel") and job.get("state") == "done" and (d / "gaussians.ply").exists():
+                job["hires"] = {"state": "queued", "text": "排隊中（上次沒做完，重新開始）", "prog": None}
+                HIRES_Q.put(job["id"])
+            else:
+                job["hires"] = None
+            save_job(job)
+        if (job.get("hires") or {}).get("state") != "done":
+            for name in HIRES_FILES:
+                rm(d / name)
+        if job.get("state") == "done":
             if (d / "video_color.mp4").exists():
                 if (job.get("color") or {}).get("state") != "done":
                     job["color"] = {"state": "done", "done": len((job.get("media") or {}).get("cams") or [])}
@@ -242,7 +311,8 @@ def clear_outputs(job: dict) -> list[str]:
     moved = []
     for name in ["gaussians.ply", "pts.npz", "depth.png", "video_color.mp4", "video_depth.mp4", "video_points.mp4",
                  "scene.blend", "scene.blend1", "blender_preview.jpg", "lichtfeld_view.ply",
-                 "video_color.camera_path.json", "video_color.lfs-raw.mp4", "video_color.lfs-part.mp4"]:
+                 "video_color.camera_path.json", "video_color.lfs-raw.mp4", "video_color.lfs-part.mp4",
+                 *HIRES_FILES, *HIRES_TEMP]:
         p = d / name
         if not p.exists():
             continue
@@ -340,7 +410,8 @@ def gpu_stage(job: dict) -> None:
     log(f"3D 好了 {job['id']} {sharp_s:.0f}s {dev}")
 
 
-def color_video(job: dict, ss: int = 2) -> tuple[bool, str]:
+def color_video(job: dict, ss: int = 2, ply: str = "gaussians.ply", out: str = "video_color.mp4",
+                report: bool = True, chk=None) -> tuple[bool, str]:
     from PIL import Image
 
     if not splat_render.available():
@@ -348,21 +419,22 @@ def color_video(job: dict, ss: int = 2) -> tuple[bool, str]:
     d = jdir(job["id"])
     m = job["media"]
     W, H = m["W"], m["H"]
-    fr = d / "frames_color"
+    fr = d / ("frames_color" if out == "video_color.mp4" else "frames_" + Path(out).stem)
     shutil.rmtree(fr, ignore_errors=True)
     fr.mkdir()
-    s = splat_render.Splats(d / "gaussians.ply")
+    s = splat_render.Splats(d / ply)
     try:
         n = len(m["cams"])
         for i, c in enumerate(m["cams"]):
-            check(job)
+            (chk or check)(job)
             R, pos, f = render.camera(c, H * ss)
             img = splat_render.render(s, R, pos, f, W * ss, H * ss)
             Image.fromarray(img).resize((W, H), Image.LANCZOS).save(fr / f"{i:03d}.jpg", quality=94)
-            if i % 6 == 0:
+            if report and i % 6 == 0:
                 update(job, color={"state": "rendering", "done": i + 1, "by": "gsplat", "updated": time.time()})
-        update(job, color={"state": "encoding", "done": n, "by": "gsplat"})
-        render.encode(fr, n, d / "video_color.mp4")
+        if report:
+            update(job, color={"state": "encoding", "done": n, "by": "gsplat"})
+        render.encode(fr, n, d / out)
     finally:
         s.release()
         shutil.rmtree(fr, ignore_errors=True)
@@ -479,10 +551,370 @@ def color_only(job: dict) -> None:
     update(job, stage="done", text="完成", times=times, color=color)
 
 
-def finish_cancel(job: dict) -> str | None:
-    jid = job["id"]
-    if not job.get("_remove"):
+def hires_plan(job: dict) -> tuple[int, float] | None:
+    px = (job.get("photo") or {}).get("orig_px")
+    return hires.plan(*px) if px else None
+
+
+def _hires_set(job: dict, **kw) -> None:
+    with LOCK:
+        h = dict(job.get("hires") or {})
+        h.update(kw)
+        update(job, hires=h)
+
+
+def _hires_check(job: dict) -> None:
+    if job.get("_cancel") or job.get("_hires_cancel") or STOPPING.is_set():
+        raise Cancelled()
+
+
+def _hires_video(job: dict) -> tuple[str | None, str]:
+    d = jdir(job["id"])
+    m = job["media"]
+    err = ""
+    if splat_render.available():
+        with GPU_LOCK:
+            _hires_check(job)
+            STATE["blender_busy"] = True
+            STATE["sharp_busy"] = True
+            splat_render.release_all()
+            try:
+                ok, err = color_video(job, ply="gaussians_hires.ply", out="video_color_hires.mp4", report=False,
+                                      chk=_hires_check)
+            except Cancelled:
+                raise
+            except Exception as e:
+                ok, err = False, f"{type(e).__name__}: {e}"
+            finally:
+                STATE["sharp_busy"] = False
+                STATE["blender_busy"] = False
+        _hires_check(job)
+        if ok:
+            return "gsplat", ""
+        log("顯示卡算高精細影片失敗", job["id"], err[-600:])
+    exe = lichtfeld.usable_exe()
+    if exe is None:
+        return None, err or "沒有可以算影片的工具"
+    key = job["id"] + HIRES_PROC
+
+    def started(p: subprocess.Popen) -> None:
+        PROCS[key] = p
+        if job.get("_cancel") or job.get("_hires_cancel"):
+            p.kill()
+
+    with GPU_LOCK:
+        _hires_check(job)
+        STATE["blender_busy"] = True
+        STATE["sharp_busy"] = True
+        splat_render.release_all()
+        try:
+            ok, tail = lichtfeld.render_video(exe, d / "gaussians_hires.ply", m["cams"], d / "video_color_hires.mp4",
+                                              m["W"], m["H"], on_start=started)
+        finally:
+            PROCS.pop(key, None)
+            STATE["sharp_busy"] = False
+            STATE["blender_busy"] = False
+    _hires_check(job)
+    return ("lichtfeld", "") if ok else (None, (err + "\n" + tail).strip())
+
+
+def _hires_yield(job: dict) -> None:
+    if not (GPU_LOCK.waiting or not GPU_Q.empty()):
+        return
+    STATE["sharp_busy"] = False
+    t = time.time()
+    while GPU_LOCK.waiting and time.time() - t < 3:
+        time.sleep(0.02)
+    while True:
+        try:
+            nid = GPU_Q.get_nowait()
+        except queue.Empty:
+            break
+        _run_gpu_job(nid)
+    STATE["gpu_job"] = job["id"]
+    _hires_check(job)
+
+
+def hires_stage(job: dict) -> None:
+    import torch
+
+    d = jdir(job["id"])
+    t0 = time.perf_counter()
+    _hires_check(job)
+    _hires_set(job, state="running", text="讀原始照片", prog=0.01, error=None, note=None, cancel=None)
+    rgb, photo = pipeline.load_photo(d / job["input"], long_side=None)
+    H, W = rgb.shape[:2]
+    pl = hires.plan(W, H)
+    if pl is None:
+        raise RuntimeError("這張照片太小，高精細沒有幫助")
+    f35 = float((job.get("sharp") or {}).get("f35") or job.get("f35_override") or photo["f35"])
+    cam = {"f": pipeline.f_px_of(f35, W, H), "cx": W / 2, "cy": H / 2, "w": W, "h": H}
+    bxs = hires.boxes(W, H, *pl)
+    times = {}
+    recs = []
+    t = time.perf_counter()
+    try:
+        for k, box in enumerate(bxs):
+            _hires_check(job)
+            text = f"分塊算 3D：第 {k + 1}/{len(bxs)} 塊"
+            _hires_set(job, text=wait_text(text), prog=0.03 + 0.32 * k / len(bxs), grid=pl[0])
+            tin = hires.tile_input(rgb, box)
+            with GPU_LOCK:
+                _hires_check(job)
+                STATE["sharp_busy"] = True
+                splat_render.release_all()
+                torch.cuda.empty_cache()
+                if not SHARP.loaded:
+                    _hires_set(job, text="載入 SHARP 模型")
+                    SHARP.load()
+                _hires_set(job, text=text)
+                x0, y0, x1, y1 = box
+                g, _ = SHARP.predict(tin, cam["f"], size=(x1 - x0, y1 - y0), center=(cam["cx"] - x0, cam["cy"] - y0))
+                STATE["last_sharp"] = time.time()
+            recs.append({"box": box, **hires.gaussians(g)})
+            del g, tin
+            _hires_yield(job)
+    finally:
+        STATE["sharp_busy"] = False
+    times["tiles_s"] = round(time.perf_counter() - t, 1)
+    _hires_check(job)
+    t = time.perf_counter()
+    base = hires.base_grid(d / "gaussians.ply")
+
+    def on_tile(k: int) -> None:
+        _hires_check(job)
+        _hires_set(job, text=f"對齊、拼接：第 {k + 1}/{len(recs)} 塊", prog=0.35 + 0.15 * k / len(recs))
+
+    merged = hires.merge(recs, base, cam, on_tile)
+    del recs, base
+    times["merge_s"] = round(time.perf_counter() - t, 1)
+    _hires_yield(job)
+    note = None
+    t = time.perf_counter()
+    fitter = None
+    try:
+        if not splat_render.available():
+            raise RuntimeError(splat_render.error() or "gsplat unavailable")
+        fitter = hires.Fitter(merged, rgb, cam)
+        n = fitter.iters
+
+        def fit_text() -> str:
+            return f"照原照片調顏色 {round(100 * fitter.done / n)}%"
+
+        while fitter.done < n:
+            _hires_set(job, text=wait_text(fit_text()), prog=0.5 + 0.43 * fitter.done / n)
+            with GPU_LOCK:
+                _hires_check(job)
+                STATE["sharp_busy"] = "fit"
+                splat_render.release_all(splat_render.BIG)
+                fitter.to("cuda")
+                _hires_set(job, text=fit_text())
+                while fitter.done < n:
+                    fitter.step()
+                    i = fitter.done
+                    if i % 75 == 0:
+                        _hires_set(job, text=fit_text(), prog=0.5 + 0.43 * i / n)
+                    if i % 25 == 0:
+                        _hires_check(job)
+                        if GPU_LOCK.waiting or not GPU_Q.empty():
+                            break
+                if fitter.done < n:
+                    fitter.to("cpu")
+                else:
+                    final = fitter.result()
+                STATE["sharp_busy"] = False
+            if fitter.done < n:
+                _hires_yield(job)
+    except Cancelled:
+        raise
+    except Exception as e:
+        log("高精細調顏色失敗，改用沒調的版本", job["id"], f"{type(e).__name__}: {e}")
+        note = "這次沒有照原照片調顏色（顯示卡記憶體不夠或出錯）"
+        final = {k: v for k, v in merged.items() if k != "fit"}
+    finally:
+        STATE["sharp_busy"] = False
+        fitter = None
+        torch.cuda.empty_cache()
+    times["fit_s"] = round(time.perf_counter() - t, 1)
+    del merged, rgb
+    _hires_check(job)
+    _hires_set(job, text="存高精細 3D 檔", prog=0.94)
+    n = hires.write_ply(d / "gaussians_hires.ply", final)
+    del final
+    _hires_yield(job)
+    _hires_set(job, text=wait_text("算高精細彩色影片"), prog=0.96)
+    t = time.perf_counter()
+    by, err = _hires_video(job)
+    times["video_s"] = round(time.perf_counter() - t, 1)
+    _hires_check(job)
+    if by is None:
+        note = (note + "；" if note else "") + "高精細彩色影片沒做出來"
+        log("高精細彩色影片沒做出來", job["id"], err[:300])
+    times["total_s"] = round(time.perf_counter() - t0, 1)
+    _hires_set(job, state="done", text="完成", prog=None, gaussians=n, grid=pl[0], times=times, video_by=by,
+               note=note, at=time.time())
+    log(f"高精細完成 {job['id']} {n} 顆 {times['total_s']}s")
+
+
+def run_hires(jid: str) -> None:
+    job = JOBLIST.get(jid)
+    if job is None or (job.get("hires") or {}).get("state") != "queued" or job.get("_cancel"):
+        return
+    STATE["gpu_job"] = jid
+    STATE["hires_job"] = jid
+    try:
+        hires_stage(job)
+    except Cancelled:
+        if STOPPING.is_set() and not (job.get("_cancel") or job.get("_hires_cancel")):
+            return
+        if job.get("_cancel"):
+            update(job, hires=None)
+            if finish_cancel(job):
+                clear_hires_files(job)
+        else:
+            clear_hires_files(job)
+            update(job, hires=None)
+    except Exception as e:
+        clear_hires_files(job)
+        log("高精細出錯", jid, traceback.format_exc())
+        update(job, hires={"state": "failed", "text": "沒做出來", "error": str(e)[:400], "prog": None})
+    finally:
+        job.pop("_hires_cancel", None)
+        STATE["gpu_job"] = None
+        STATE["hires_job"] = None
+        STATE["sharp_busy"] = False
+        STATE["last_sharp"] = time.time()
+        if job.get("_remove") and not STOPPING.is_set():
+            finish_cancel(job)
+        import gc
+
+        gc.collect()
+        try:
+            import torch
+
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+
+def _stage_files(d: Path, names: list[str]) -> tuple[list[tuple[Path, Path]], str | None]:
+    moved = []
+    for name in names:
+        p = d / name
+        if not p.exists():
+            continue
+        q = p.with_name(name + ".del")
+        for i in range(5):
+            try:
+                os.replace(p, q)
+                moved.append((p, q))
+                break
+            except OSError:
+                if i < 4:
+                    time.sleep(0.1)
+                    continue
+                for a, b in reversed(moved):
+                    try:
+                        os.replace(b, a)
+                    except OSError:
+                        pass
+                return [], name
+    return moved, None
+
+
+def clear_hires_files(job: dict) -> str | None:
+    d = jdir(job["id"])
+    moved, stuck = _stage_files(d, HIRES_FILES + HIRES_TEMP)
+    if stuck:
+        return stuck
+    for p, q in moved:
+        rm(q)
+    shutil.rmtree(d / "frames_video_color_hires", ignore_errors=True)
+    return None
+
+
+def request_hires(jid: str) -> str | None:
+    job = JOBLIST.get(jid)
+    if job is None:
+        return "沒有這張"
+    if job.get("state") != "done" or not (jdir(jid) / "gaussians.ply").exists():
+        return "要等這張算完才能做高精細版"
+    if (job.get("hires") or {}).get("state") in ("queued", "running"):
+        return "高精細版已經在排了"
+    if busy(job):
+        return "還在做影片，等它做完再按"
+    if hires_plan(job) is None:
+        return "這張照片太小，高精細沒有幫助"
+    stuck = clear_hires_files(job)
+    if stuck:
+        return f"有檔案正被別的程式開著（{stuck}），關掉後再按"
+    job.pop("_hires_cancel", None)
+    update(job, hires={"state": "queued", "text": "排隊中", "prog": None})
+    HIRES_Q.put(jid)
+    return None
+
+
+def cancel_hires(jid: str) -> str | None:
+    job = JOBLIST.get(jid)
+    if job is None:
         return None
+    h = job.get("hires") or {}
+    if h.get("state") not in ("queued", "running"):
+        return None
+    with LOCK:
+        job["_hires_cancel"] = True
+        if h.get("state") == "queued" and STATE["hires_job"] != jid:
+            update(job, hires=None)
+            return None
+    p = PROCS.get(jid + HIRES_PROC)
+    if p:
+        try:
+            p.kill()
+        except OSError:
+            pass
+    _hires_set(job, text="取消中…", cancel=True)
+    return None
+
+
+def drop_hires(jid: str) -> str | None:
+    job = JOBLIST.get(jid)
+    if job is None:
+        return "沒有這張"
+    if (job.get("hires") or {}).get("state") in ("queued", "running"):
+        return "高精細版還在做，先取消"
+    d = jdir(jid)
+    with lichtfeld._VIEW_LOCK:
+        moved, stuck = _stage_files(d, HIRES_FILES)
+        if stuck:
+            return f"{stuck} 正被別的程式開著，關掉後再刪"
+        for p, q in moved:
+            try:
+                os.replace(q, p)
+            except OSError:
+                pass
+        failed = [p.name for p, q in moved if not to_recycle_bin(p)]
+        if (d / "gaussians_hires.ply").exists():
+            return f"{failed[0]} 刪不掉，關掉開著它的程式後再刪一次" if failed else None
+        for name in HIRES_FILES:
+            rm(d / name)
+            rm(d / (name + ".del"))
+        update(job, hires=None)
+    return None
+
+
+def finish_cancel(job: dict) -> str | None:
+    with LOCK:
+        if not job.get("_remove") or job.get("_finishing"):
+            return None
+        job["_finishing"] = True
+    try:
+        return _finish_remove(job)
+    finally:
+        job.pop("_finishing", None)
+
+
+def _finish_remove(job: dict) -> str | None:
+    jid = job["id"]
     if not jdir(jid).exists() or to_recycle_bin(jdir(jid)):
         with LOCK:
             JOBLIST.pop(jid, None)
@@ -493,75 +925,111 @@ def finish_cancel(job: dict) -> str | None:
     with LOCK:
         for k in ("_cancel", "_remove", "removing"):
             job.pop(k, None)
+        back = job.pop("_hires_back", None)
         if job.get("state") in ("queued", "running"):
             job.update(state="error", text="出錯了", error=msg, prog=None)
+        elif back and job.get("hires") is None:
+            job["hires"] = {**back, "state": "queued", "text": "排隊中", "prog": None}
+            HIRES_Q.put(jid)
         save_job(job)
     log("移除失敗", jid)
     _notify(jid)
     return msg
 
 
+def _run_gpu_job(jid: str) -> None:
+    job = JOBLIST.get(jid)
+    if job is None or job.get("_cancel") or job.get("state") != "queued":
+        if job is not None and job.get("_cancel"):
+            finish_cancel(job)
+        return
+    STATE["gpu_job"] = jid
+    try:
+        gpu_stage(job)
+        CPU_Q.put(jid)
+    except Cancelled:
+        finish_cancel(job)
+    except Exception as e:
+        log("出錯", jid, traceback.format_exc())
+        update(job, state="error", text="出錯了", error=str(e)[:600], prog=None)
+        if job.get("_remove"):
+            finish_cancel(job)
+    finally:
+        STATE["gpu_job"] = None
+        STATE["last_sharp"] = time.time()
+
+
+def _gpu_once() -> None:
+    try:
+        jid = GPU_Q.get(timeout=2)
+    except queue.Empty:
+        try:
+            hid = HIRES_Q.get_nowait()
+        except queue.Empty:
+            if (SHARP.loaded and time.time() - STATE["last_sharp"] > IDLE_RELEASE_S and GPU_Q.empty()
+                    and HIRES_Q.empty()):
+                SHARP.release()
+                log("模型閒置太久，先放掉")
+            return
+        run_hires(hid)
+        return
+    _run_gpu_job(jid)
+
+
 def gpu_worker() -> None:
     while True:
         try:
-            jid = GPU_Q.get(timeout=5)
-        except queue.Empty:
-            if SHARP.loaded and time.time() - STATE["last_sharp"] > IDLE_RELEASE_S and GPU_Q.empty():
-                SHARP.release()
-                log("模型閒置太久，先放掉")
-            continue
-        job = JOBLIST.get(jid)
-        if job is None or job.get("_cancel") or job.get("state") != "queued":
-            if job is not None and job.get("_cancel"):
-                finish_cancel(job)
-            continue
-        STATE["gpu_job"] = jid
-        try:
-            gpu_stage(job)
-            CPU_Q.put(jid)
-        except Cancelled:
-            finish_cancel(job)
-        except Exception as e:
-            log("出錯", jid, traceback.format_exc())
+            _gpu_once()
+        except Exception:
+            log("出錯", traceback.format_exc())
+            time.sleep(1)
+
+
+def _cpu_once() -> None:
+    item = CPU_Q.get()
+    only_color = isinstance(item, tuple)
+    jid = item[1] if only_color else item
+    job = JOBLIST.get(jid)
+    if job is None:
+        return
+    if job.get("_cancel"):
+        finish_cancel(job)
+        return
+    STATE["cpu_job"] = jid
+    try:
+        if only_color:
+            color_only(job)
+        else:
+            cpu_stage(job)
+    except Cancelled:
+        finish_cancel(job)
+    except Exception as e:
+        log("出錯", jid, traceback.format_exc())
+        if only_color:
+            update(job, color={"state": "failed", "done": 0, "error": str(e)[:300]})
+        else:
             update(job, state="error", text="出錯了", error=str(e)[:600], prog=None)
-        finally:
-            STATE["gpu_job"] = None
-            STATE["last_sharp"] = time.time()
+    finally:
+        STATE["cpu_job"] = None
+    if job.get("_remove") and not STOPPING.is_set():
+        finish_cancel(job)
 
 
 def cpu_worker() -> None:
     while True:
-        item = CPU_Q.get()
-        only_color = isinstance(item, tuple)
-        jid = item[1] if only_color else item
-        job = JOBLIST.get(jid)
-        if job is None:
-            continue
-        if job.get("_cancel"):
-            finish_cancel(job)
-            continue
-        STATE["cpu_job"] = jid
         try:
-            if only_color:
-                color_only(job)
-            else:
-                cpu_stage(job)
-        except Cancelled:
-            finish_cancel(job)
-        except Exception as e:
-            log("出錯", jid, traceback.format_exc())
-            if only_color:
-                update(job, color={"state": "failed", "done": 0, "error": str(e)[:300]})
-            else:
-                update(job, state="error", text="出錯了", error=str(e)[:600], prog=None)
-        finally:
-            STATE["cpu_job"] = None
+            _cpu_once()
+        except Exception:
+            log("出錯", traceback.format_exc())
+            time.sleep(1)
 
 
 def rerun(jid: str, f35: float | None) -> str | None:
     job = JOBLIST.get(jid)
     if job is None:
         return "沒有這張"
+    if (job.get("hires") or {}).get("state") in ("queued", "running"):
+        return "高精細版還在做，等它做完（或先取消）再重算"
     if busy(job):
         return "還在算，等它算完再重算"
     if f35 is not None and not (4 <= f35 <= 2000):
@@ -570,14 +1038,16 @@ def rerun(jid: str, f35: float | None) -> str | None:
     if stuck:
         return f"有檔案正被別的程式開著（{stuck[0]}），關掉後再重算"
     update(job, f35_override=f35, state="queued", stage="queued", text="排隊中", error=None, prog=None,
-           sharp=None, media=None, color={"state": "waiting", "done": 0})
+           sharp=None, media=None, color={"state": "waiting", "done": 0}, hires=None)
     GPU_Q.put(jid)
     return None
 
 
 def busy(job: dict) -> bool:
     return (job.get("state") in ("queued", "running", "adding") or STATE["cpu_job"] == job["id"]
-            or (job.get("color") or {}).get("state") in ("rendering", "encoding", "pending"))
+            or STATE["gpu_job"] == job["id"] or STATE["hires_job"] == job["id"]
+            or (job.get("color") or {}).get("state") in ("rendering", "encoding", "pending")
+            or (job.get("hires") or {}).get("state") in ("queued", "running"))
 
 
 def remove(jid: str) -> str | None:
@@ -586,12 +1056,26 @@ def remove(jid: str) -> str | None:
         return None
     with LOCK:
         job.update(_cancel=True, _remove=True, removing=True)
-        later = job.get("state") in ("queued", "running") or STATE["cpu_job"] == jid
+        h = job.get("hires") or {}
+        if h.get("state") in ("queued", "running"):
+            if STATE["hires_job"] != jid:
+                job["_hires_back"] = h
+                job["hires"] = None
+            else:
+                job["hires"] = {**h, "cancel": True}
+        later = (job.get("state") in ("queued", "running") or STATE["cpu_job"] == jid or STATE["gpu_job"] == jid
+                 or STATE["hires_job"] == jid)
+        if later:
+            save_job(job)
     _notify(jid)
     if later:
-        p = PROCS.get(jid)
-        if p:
-            p.kill()
+        for key in (jid, jid + HIRES_PROC):
+            p = PROCS.get(key)
+            if p:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
         return None
     return finish_cancel(job)
 
@@ -605,15 +1089,18 @@ def open_with(jid: str, what: str) -> str | None:
         if not (BLENDER and (d / "scene.blend").exists()):
             return "還沒有 Blender 檔"
         subprocess.Popen([str(BLENDER), str(d / "scene.blend")], cwd=str(BLENDER.parent))
-    elif what == "lichtfeld":
-        if not (d / "gaussians.ply").exists():
+    elif what in ("lichtfeld", "lichtfeld_hires"):
+        ply = d / ("gaussians_hires.ply" if what == "lichtfeld_hires" else "gaussians.ply")
+        if what == "lichtfeld_hires" and (job.get("hires") or {}).get("state") != "done":
+            return "高精細版還沒做好"
+        if not ply.exists():
             return "還沒有 3D 檔"
         exe = lichtfeld.usable_exe()
         if exe is None:
             return "LichtFeld 開不起來"
         if gpu_busy():
             return "顯示卡正在算別張，等它算完再開"
-        if not lichtfeld.open_viewer(exe, d / "gaussians.ply"):
+        if not lichtfeld.open_viewer(exe, ply):
             return "LichtFeld 開不起來"
     elif what == "folder":
         os.startfile(str(d))
@@ -626,10 +1113,12 @@ def open_with(jid: str, what: str) -> str | None:
 
 def busy_count() -> int:
     with LOCK:
-        return sum(1 for j in JOBLIST.values() if j.get("state") in ("queued", "running"))
+        return sum(1 for j in JOBLIST.values() if j.get("state") in ("queued", "running")
+                   or (j.get("hires") or {}).get("state") in ("queued", "running"))
 
 
 def stop_all() -> None:
+    STOPPING.set()
     for p in list(PROCS.values()):
         try:
             p.kill()
